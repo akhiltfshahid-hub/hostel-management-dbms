@@ -6,6 +6,7 @@ Every SQLite connection enables PRAGMA foreign_keys = ON.
 sqlite3.IntegrityError is caught in execute_write() and shown as st.error().
 """
 
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 
@@ -17,7 +18,8 @@ import streamlit as st
 
 DB_PATH = Path(__file__).resolve().parent / "hostel.db"
 BRANCHES = ["CSE", "ISE", "ECE", "EEE", "MECH", "CIVIL"]
-MONTH_RE = re.compile(r"\d{4}-\d{2}")
+MONTH_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
+PHONE_RE = re.compile(r"\d{10,13}")
 
 
 # ------------------------------------------------------------- ui feedback
@@ -145,7 +147,7 @@ def render_occupancy_chart():
     )
     st.plotly_chart(
         fig,
-        use_container_width=True,
+        width="stretch",
         config={"displaylogo": False, "modeBarButtonsToRemove": ["lasso2d", "select2d"]},
     )
 
@@ -188,7 +190,7 @@ def render_fee_chart():
     )
     st.plotly_chart(
         fig,
-        use_container_width=True,
+        width="stretch",
         config={"displaylogo": False, "modeBarButtonsToRemove": ["lasso2d", "select2d"]},
     )
 
@@ -616,14 +618,36 @@ def get_conn():
     return conn
 
 
+def ensure_db():
+    """Build hostel.db from schema.sql + seed.sql if it is missing or empty."""
+    ready = False
+    if DB_PATH.exists():
+        with closing(sqlite3.connect(DB_PATH)) as conn:
+            ready = (
+                conn.execute(
+                    "SELECT COUNT(*) FROM sqlite_master "
+                    "WHERE type='table' AND name='Students'"
+                ).fetchone()[0]
+                > 0
+            )
+    if ready:
+        return
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        base = Path(__file__).resolve().parent
+        conn.executescript((base / "schema.sql").read_text(encoding="utf-8"))
+        conn.executescript((base / "seed.sql").read_text(encoding="utf-8"))
+        conn.commit()
+
+
 def _plain_params(params):
     """Convert numpy scalars from DataFrames to native Python for sqlite3."""
     return tuple(p.item() if hasattr(p, "item") else p for p in params)
 
 
 def run_query(sql, params=()):
-    """Run a SELECT and return a DataFrame."""
-    with get_conn() as conn:
+    """Run a SELECT and return a DataFrame (connection always closed)."""
+    with closing(get_conn()) as conn:
         return pd.read_sql_query(sql, conn, params=_plain_params(params))
 
 
@@ -636,12 +660,26 @@ def scalar(sql, params=()):
 
 def execute_write(sql, params=(), action="Save"):
     """Run an INSERT/UPDATE/DELETE with FK pragma on; friendly errors on failure."""
-    with get_conn() as conn:
+    with closing(get_conn()) as conn:
         try:
             conn.execute(sql, _plain_params(params))
             conn.commit()
             return True
-        except sqlite3.IntegrityError as exc:
+        except sqlite3.Error as exc:
+            conn.rollback()
+            st.error(f"⚠️ {action} failed: {exc}")
+            return False
+
+
+def execute_write_many(statements, action="Save"):
+    """Run several writes atomically with FK checks; roll back on failure."""
+    with closing(get_conn()) as conn:
+        try:
+            for sql, params in statements:
+                conn.execute(sql, _plain_params(params))
+            conn.commit()
+            return True
+        except sqlite3.Error as exc:
             conn.rollback()
             st.error(f"⚠️ {action} failed: {exc}")
             return False
@@ -651,6 +689,9 @@ def students_df():
     return run_query(
         "SELECT usn, name, phone, branch, year, room_id FROM Students ORDER BY usn"
     )
+
+
+ensure_db()
 
 
 # ------------------------------------------------------------------ pages
@@ -697,7 +738,7 @@ def page_dashboard():
         "SELECT room_no, block_name, capacity, occupied_beds, available_beds "
         "FROM room_vacancy_view"
     )
-    st.dataframe(df, use_container_width=True)
+    st.dataframe(df, width="stretch")
 
 
 def page_room_allocation():
@@ -723,6 +764,8 @@ def page_room_allocation():
             usn, name, phone = usn.strip().upper(), name.strip(), phone.strip()
             if not usn or not name or not phone:
                 st.error("⚠️ Please fill USN, Name and Phone.")
+            elif not PHONE_RE.fullmatch(phone):
+                st.error("⚠️ Phone must contain 10–13 digits.")
             elif room_no is None:
                 st.error("⚠️ No room with available beds to register the student.")
             else:
@@ -736,7 +779,6 @@ def page_room_allocation():
                     action="Add Student",
                 )
                 if ok:
-                    st.success(f"✅ Student {usn} registered in room {room_no}.")
                     queue_feedback(f"{usn} registered in room {room_no}")
                     st.rerun()
 
@@ -754,7 +796,7 @@ def page_room_allocation():
             "SELECT s.usn, s.name, s.phone, s.branch, s.year, r.room_no "
             "FROM Students s LEFT JOIN Rooms r ON r.room_id = s.room_id ORDER BY s.usn"
         )
-    st.dataframe(df, use_container_width=True)
+    st.dataframe(df, width="stretch")
 
     st.subheader("Update or delete a student")
     students = students_df()
@@ -765,30 +807,71 @@ def page_room_allocation():
         cur = run_query(
             "SELECT usn, phone, room_id FROM Students WHERE usn = ?", (sel_usn,)
         ).iloc[0]
+        old_room_id = None if pd.isna(cur["room_id"]) else int(cur["room_id"])
 
         with st.form("update_student"):
-            new_phone = st.text_input("Phone", value=cur["phone"], key="u_phone")
-            room_df = run_query("SELECT room_id, room_no FROM Rooms ORDER BY room_no")
-            rooms_list = room_df["room_no"].tolist()
-            cur_room = (
-                run_query("SELECT room_no FROM Rooms WHERE room_id = ?", (cur["room_id"],)).iloc[0, 0]
-                if cur["room_id"] is not None
-                else ""
+            new_phone = st.text_input("Phone", value=cur["phone"], key=f"u_phone_{sel_usn}")
+            room_df = run_query(
+                "SELECT room_id, room_no, capacity, occupied_count FROM Rooms ORDER BY room_no"
             )
+            if old_room_id is None:
+                selectable = room_df[room_df["occupied_count"] < room_df["capacity"]]
+            else:
+                selectable = room_df[
+                    (room_df["occupied_count"] < room_df["capacity"])
+                    | (room_df["room_id"] == old_room_id)
+                ]
+            rooms_list = selectable["room_no"].tolist()
+            cur_room_rows = (
+                run_query("SELECT room_no FROM Rooms WHERE room_id = ?", (old_room_id,))
+                if old_room_id is not None
+                else pd.DataFrame()
+            )
+            cur_room = cur_room_rows.iloc[0, 0] if not cur_room_rows.empty else ""
             room_idx = rooms_list.index(cur_room) if cur_room in rooms_list else 0
             new_room = st.selectbox("Room", rooms_list, index=room_idx)
             if st.form_submit_button("Update Student"):
-                new_room_id = run_query(
-                    "SELECT room_id FROM Rooms WHERE room_no = ?", (new_room,)
-                ).iloc[0, 0]
-                ok = execute_write(
-                    "UPDATE Students SET phone = ?, room_id = ? WHERE usn = ?",
-                    (new_phone.strip(), new_room_id, sel_usn),
-                    action="Update Student",
-                )
-                if ok:
-                    st.success(f"✅ Student {sel_usn} updated.")
-                    st.rerun()
+                new_phone = new_phone.strip()
+                if not PHONE_RE.fullmatch(new_phone):
+                    st.error("⚠️ Phone must contain 10–13 digits.")
+                elif not rooms_list:
+                    st.error("⚠️ No rooms available.")
+                else:
+                    new_room_row = run_query(
+                        "SELECT room_id, capacity, occupied_count FROM Rooms WHERE room_no = ?",
+                        (new_room,),
+                    ).iloc[0]
+                    new_room_id = new_room_row["room_id"]
+                    if new_room_id == old_room_id:
+                        statements = [(
+                            "UPDATE Students SET phone = ?, room_id = ? WHERE usn = ?",
+                            (new_phone, new_room_id, sel_usn),
+                        )]
+                    elif new_room_row["occupied_count"] >= new_room_row["capacity"]:
+                        statements = []
+                        st.error("⚠️ That room is full. Choose a room with a free bed.")
+                    else:
+                        statements = []
+                        if old_room_id is not None:
+                            statements.append((
+                                "UPDATE Rooms SET occupied_count = occupied_count - 1 "
+                                "WHERE room_id = ?",
+                                (old_room_id,),
+                            ))
+                        statements.append((
+                            "UPDATE Rooms SET occupied_count = occupied_count + 1 "
+                            "WHERE room_id = ?",
+                            (new_room_id,),
+                        ))
+                        statements.append((
+                            "UPDATE Students SET phone = ?, room_id = ? WHERE usn = ?",
+                            (new_phone, new_room_id, sel_usn),
+                        ))
+                    if statements:
+                        ok = execute_write_many(statements, action="Update Student")
+                        if ok:
+                            queue_feedback(f"Student {sel_usn} updated")
+                            st.rerun()
 
         if st.checkbox("I confirm deleting this student"):
             if st.button("🗑 Delete Student"):
@@ -796,9 +879,7 @@ def page_room_allocation():
                     "DELETE FROM Students WHERE usn = ?", (sel_usn,), action="Delete Student"
                 )
                 if ok:
-                    st.success(
-                        f"✅ Student {sel_usn} deleted; occupied_count was decremented by trigger."
-                    )
+                    queue_feedback(f"Student {sel_usn} deleted")
                     st.rerun()
 
 
@@ -828,7 +909,6 @@ def page_fees():
                         action="Record Payment",
                     )
                     if ok:
-                        st.success("✅ Payment recorded.")
                         queue_feedback(f"₹{amount:,.2f} payment recorded for {usn}")
                         st.rerun()
 
@@ -855,7 +935,6 @@ def page_fees():
                 action="Mark Paid",
             )
             if ok:
-                st.success("✅ Payment marked Paid.")
                 queue_feedback("Payment marked as Paid")
                 st.rerun()
 
@@ -873,7 +952,7 @@ def page_fees():
     if df.empty:
         st.info("No fee records.")
     else:
-        st.dataframe(df.sort_values("month", ascending=False), use_container_width=True)
+        st.dataframe(df.sort_values("month", ascending=False), width="stretch")
 
 
 def page_complaints():
@@ -903,9 +982,7 @@ def page_complaints():
                         action="Log Complaint",
                     )
                     if ok:
-                        st.success("✅ Complaint logged.")
-                        if status == "Resolved":
-                            queue_feedback("Complaint logged as resolved")
+                        queue_feedback(f"Complaint logged ({status})")
                         st.rerun()
 
     st.subheader("Update complaint status")
@@ -928,9 +1005,7 @@ def page_complaints():
                 action="Update Status",
             )
             if ok:
-                st.success(f"✅ Complaint #{cid} updated to {new_status}.")
-                if new_status == "Resolved":
-                    queue_feedback(f"Complaint #{cid} resolved")
+                queue_feedback(f"Complaint #{cid} → {new_status}")
                 st.rerun()
 
 
@@ -1008,7 +1083,7 @@ ORDER BY w.name;
         if df.empty:
             st.info("No rows.")
         else:
-            st.dataframe(df, use_container_width=True)
+            st.dataframe(df, width="stretch")
         st.divider()
 
 

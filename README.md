@@ -7,7 +7,8 @@
 - **Seed data:** `seed.sql` — 3 blocks, 8 rooms, 15 students, 3 wardens, 18 fee payments, 6 complaints
 - **Database builder:** `init_db.py` — `python init_db.py` creates `hostel.db` from `schema.sql` + `seed.sql` and prints the table counts plus the vacancy view
 - **Web app:** `app.py` — Python + Streamlit; run with `streamlit run app.py` (open http://localhost:8501)
-- **Dependencies:** `requirements.txt` (`streamlit>=1.30`, `pandas`)
+- **Dependencies:** `requirements.txt` (`streamlit>=1.50`, `pandas`, `plotly>=5.18`)
+- **Self-healing:** if `hostel.db` is missing, `app.py` rebuilds it from `schema.sql` + `seed.sql` on first launch
 
 ## 2. ER Diagram (Mermaid — entities, attributes, keys, cardinalities)
 
