@@ -71,7 +71,19 @@ CREATE TABLE Complaints (
                                              'Noise', 'Cleanliness', 'Water Supply')),
     description  TEXT NOT NULL CHECK (length(description) > 0),
     status       TEXT NOT NULL CHECK (status IN ('Open', 'InProgress', 'Resolved')),
-    created_at   DATETIME NOT NULL DEFAULT (datetime('now'))
+    created_at   DATETIME NOT NULL DEFAULT (datetime('now')),
+    warden_remarks TEXT NULL
+);
+
+-- ============================================================== Users (auth)
+CREATE TABLE Users (
+    user_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    login_id      TEXT UNIQUE NOT NULL,
+    full_name     TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role          TEXT NOT NULL CHECK (role IN ('Student', 'Warden')),
+    linked_usn    TEXT NULL REFERENCES Students(usn) ON DELETE CASCADE,
+    block_id      INTEGER NULL REFERENCES Hostel_Blocks(block_id) ON DELETE CASCADE
 );
 
 -- ============================================================== Triggers

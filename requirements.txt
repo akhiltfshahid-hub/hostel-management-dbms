@@ -1,3 +1,4 @@
 streamlit>=1.50
 pandas
 plotly>=5.18
+qrcode[pil]

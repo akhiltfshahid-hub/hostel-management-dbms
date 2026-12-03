@@ -3,9 +3,9 @@
 
 -- Hostel_Blocks (block_id, block_name, gender_type)
 INSERT INTO Hostel_Blocks (block_id, block_name, gender_type) VALUES
-    (1, 'North Wing', 'Male'),
-    (2, 'South Wing', 'Female'),
-    (3, 'East Wing',  'Male');
+    (1, 'Block A', 'Male'),
+    (2, 'Block B', 'Female'),
+    (3, 'Block C',  'Male');
 
 -- Rooms (room_id, room_no, block_id, capacity, room_type, monthly_rent)
 INSERT INTO Rooms (room_id, room_no, block_id, capacity, room_type, monthly_rent) VALUES
@@ -40,7 +40,8 @@ INSERT INTO Students (usn, name, phone, branch, year, room_id, join_date) VALUES
     ('21CIVIL012', 'Geetha Mathew', '9876540012', 'CIVIL', 2, 203, '2023-05-22'),
     ('22ISE013', 'Danish Khan',    '9876540013', 'ISE',   3, 301, '2022-04-18'),
     ('22ECE014', 'Sujata Hegde',   '9876540014', 'ECE',   4, 302, '2022-05-26'),
-    ('22CSE015', 'Rajesh Lobo',    '9876540015', 'CSE',   2, 302, '2022-07-04');
+    ('22CSE015', 'Rajesh Lobo',    '9876540015', 'CSE',   2, 302, '2022-07-04'),
+    ('25SUUBECS1282', 'Sayantan Roy', '9876540016', 'CSE', 2, 102, '2025-08-12');
 
 -- Fee_Payments (payment_id, usn, amount, month, status, paid_date)
 -- Months in YYYY-MM; Paid rows have paid_date, Pending rows have NULL.
@@ -62,7 +63,8 @@ INSERT INTO Fee_Payments (payment_id, usn, amount, month, status, paid_date) VAL
     (15, '22MECH011', 8000.00, '2026-07', 'Paid',    '2026-07-14'),
     (16, '22MECH011', 9000.00, '2026-08', 'Pending', NULL),
     (17, '21ISE007', 10000.00, '2026-08', 'Paid',    '2026-08-01'),
-    (18, '22ECE014',  8000.00, '2026-10', 'Paid',    '2026-10-05');
+    (18, '22ECE014',  8000.00, '2026-10', 'Paid',    '2026-10-05'),
+    (19, '25SUUBECS1282', 8000.00, '2026-11', 'Pending', NULL);
 
 -- Complaints (complaint_id, usn, category, description, status, created_at)
 INSERT INTO Complaints (complaint_id, usn, category, description, status, created_at) VALUES
@@ -71,4 +73,11 @@ INSERT INTO Complaints (complaint_id, usn, category, description, status, create
     (3, '22ECE003', 'Noise',         'Roommate talks loudly late at night',       'Open',       '2026-11-01 22:40:00'),
     (4, '22MECH005','Electrical',    'Plug points not working near study area',    'Open',       '2026-11-03 15:10:00'),
     (5, '22ISE013','Cleanliness',    'Hallway dirty',                              'Resolved',   '2026-11-05 18:22:00'),
-    (6, '22ECE010','Water Supply',   'Water supply low in the evening',            'Open',       '2026-11-04 09:30:00');
+    (6, '22ECE010','Water Supply',   'Water supply low in the evening',            'Open',       '2026-11-04 09:30:00'),
+    (7, '25SUUBECS1282', 'Maintenance', 'Ceiling fan in room 102 is wobbling',      'Open',       '2026-11-06 09:00:00');
+
+-- Users (SHA-256 hashes: student123 / warden123)
+INSERT INTO Users (user_id, login_id, full_name, password_hash, role, linked_usn, block_id) VALUES
+    (1, '25SUUBECS1282', 'Sayantan Roy', '703b0a3d6ad75b649a28adde7d83c6251da457549263bc7ff45ec709b0a8448b', 'Student', '25SUUBECS1282', NULL),
+    (2, 'SNPSU@WARDEN01', 'Rajesh Kumar', 'a08cacabcf3487a4830186ace52ea1cb2cabe3a69b9a037f2fcd67218963aaa3', 'Warden', NULL, 1);
+

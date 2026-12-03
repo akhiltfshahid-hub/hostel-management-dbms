@@ -3,11 +3,12 @@
 ## 1. Project Overview & Tech Stack
 
 - **Database:** SQLite — the file `hostel.db`
-- **Schema:** `schema.sql` — 6 tables, 2 triggers, 1 view
-- **Seed data:** `seed.sql` — 3 blocks, 8 rooms, 15 students, 3 wardens, 18 fee payments, 6 complaints
-- **Database builder:** `init_db.py` — `python init_db.py` creates `hostel.db` from `schema.sql` + `seed.sql` and prints the table counts plus the vacancy view
+- **Schema:** `schema.sql` — 7 tables, 2 triggers, 1 view
+- **Seed data:** `seed.sql` — 3 blocks (Block A/B/C), 8 rooms, 16 students, 3 wardens, 19 fee payments, 7 complaints, 2 auth users
+- **Database builder:** `init_db.py` — `python init_db.py --clean` rebuilds `hostel.db` from `schema.sql` + `seed.sql` and prints counts, integrity and the vacancy view
 - **Web app:** `app.py` — Python + Streamlit; run with `streamlit run app.py` (open http://localhost:8501)
-- **Dependencies:** `requirements.txt` (`streamlit>=1.50`, `pandas`, `plotly>=5.18`)
+- **Login:** Student `25SUUBECS1282` / `student123` · Warden `SNPSU@WARDEN01` / `warden123` (SHA-256 hashes; register new accounts in the app)
+- **Dependencies:** `requirements.txt` (`streamlit>=1.50`, `pandas`, `plotly>=5.18`, `qrcode[pil]`)
 - **Self-healing:** if `hostel.db` is missing, `app.py` rebuilds it from `schema.sql` + `seed.sql` on first launch
 
 ## 2. ER Diagram (Mermaid — entities, attributes, keys, cardinalities)
@@ -58,6 +59,16 @@ erDiagram
         TEXT description
         TEXT status
         DATETIME created_at
+        TEXT warden_remarks
+    }
+    Users {
+        INTEGER user_id PK
+        TEXT login_id UNIQUE
+        TEXT full_name
+        TEXT password_hash
+        TEXT role
+        TEXT linked_usn FK
+        INTEGER block_id FK
     }
 
     Hostel_Blocks ||--o{ Rooms : owns
@@ -65,6 +76,8 @@ erDiagram
     Rooms ||--o{ Students : has
     Students ||--o{ Fee_Payments : pays
     Students ||--o{ Complaints : files
+    Students ||--o{ Users : student-login
+    Hostel_Blocks ||--o{ Users : warden-login
 ```
 
 Cardinalities: a `Hostel_Blocks` row owns 0..* `Rooms` and 0..* `Wardens`; a `Rooms` row hosts 0..* `Students` (each Student has at most one Room via `room_id`); a `Students` row pays 0..* `Fee_Payments` and files 0..* `Complaints`.

@@ -8,18 +8,26 @@ sqlite3.IntegrityError is caught in execute_write() and shown as st.error().
 
 from contextlib import closing
 from datetime import date
+import hashlib
+import html
+import io
 from pathlib import Path
+import re
+import sqlite3
 
 import pandas as pd
 import plotly.graph_objects as go
-import re
-import sqlite3
+import qrcode
 import streamlit as st
 
 DB_PATH = Path(__file__).resolve().parent / "hostel.db"
 BRANCHES = ["CSE", "ISE", "ECE", "EEE", "MECH", "CIVIL"]
+BLOCK_NAMES = ["Block A", "Block B", "Block C"]
 MONTH_RE = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
 PHONE_RE = re.compile(r"\d{10,13}")
+WARDEN_ID_RE = re.compile(r"^SNPSU@WARDEN[A-Za-z0-9]+$")
+UPI_PA = "snpsu.hostel@sbi"
+UPI_PN = "SNPSU%20Hostel"
 
 
 # ------------------------------------------------------------- ui feedback
@@ -97,13 +105,21 @@ REPLAY_MENU = [
 ]
 
 
-def render_occupancy_chart():
+def render_occupancy_chart(block_name=None):
     """Stacked, animated block-wise occupancy bars from room_vacancy_view."""
-    df = run_query(
-        "SELECT block_name, COALESCE(SUM(occupied_beds), 0) AS occupied, "
-        "COALESCE(SUM(available_beds), 0) AS available "
-        "FROM room_vacancy_view GROUP BY block_name ORDER BY block_name"
-    )
+    if block_name:
+        df = run_query(
+            "SELECT block_name, COALESCE(SUM(occupied_beds), 0) AS occupied, "
+            "COALESCE(SUM(available_beds), 0) AS available "
+            "FROM room_vacancy_view WHERE block_name = ? GROUP BY block_name ORDER BY block_name",
+            (block_name,),
+        )
+    else:
+        df = run_query(
+            "SELECT block_name, COALESCE(SUM(occupied_beds), 0) AS occupied, "
+            "COALESCE(SUM(available_beds), 0) AS available "
+            "FROM room_vacancy_view GROUP BY block_name ORDER BY block_name"
+        )
     if df.empty:
         st.info("No occupancy data available yet.")
         return
@@ -152,9 +168,19 @@ def render_occupancy_chart():
     )
 
 
-def render_fee_chart():
+def render_fee_chart(block_name=None):
     """Animated donut chart of Fee_Payments status counts."""
-    df = run_query("SELECT status, COUNT(*) AS count FROM Fee_Payments GROUP BY status ORDER BY status")
+    if block_name:
+        df = run_query(
+            "SELECT f.status, COUNT(*) AS count FROM Fee_Payments f "
+            "JOIN Students s ON s.usn = f.usn "
+            "JOIN Rooms r ON r.room_id = s.room_id "
+            "JOIN Hostel_Blocks b ON b.block_id = r.block_id "
+            "WHERE b.block_name = ? GROUP BY f.status ORDER BY f.status",
+            (block_name,),
+        )
+    else:
+        df = run_query("SELECT status, COUNT(*) AS count FROM Fee_Payments GROUP BY status ORDER BY status")
     if df.empty:
         st.info("No fee records yet.")
         return
@@ -694,6 +720,227 @@ def students_df():
 ensure_db()
 
 
+# -------------------------------------------------------------- authentication
+
+def hash_password(password):
+    """SHA-256 password digest used by both seed accounts and new registrations."""
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+def verify_password(password, stored_hash):
+    return hashlib.sha256(password.encode("utf-8")).hexdigest() == str(stored_hash)
+
+
+def set_session_user(row):
+    """Keep the authenticated identity in st.session_state only."""
+    st.session_state["authenticated"] = True
+    st.session_state["role"] = str(row["role"])
+    st.session_state["login_id"] = str(row["login_id"])
+    st.session_state["full_name"] = str(row["full_name"])
+    st.session_state["block_id"] = (
+        None if pd.isna(row["block_id"]) else int(row["block_id"])
+    )
+    st.session_state["linked_usn"] = (
+        None if pd.isna(row["linked_usn"]) else str(row["linked_usn"])
+    )
+
+
+def clear_session_user():
+    for key in ("authenticated", "role", "login_id", "full_name", "block_id", "linked_usn"):
+        st.session_state.pop(key, None)
+
+
+def block_name_for_id(block_id):
+    if block_id is None:
+        return ""
+    row = run_query("SELECT block_name FROM Hostel_Blocks WHERE block_id = ?", (block_id,))
+    return row.iloc[0, 0] if not row.empty else ""
+
+
+def routing_for_usn(usn):
+    """Resolve Students -> Rooms -> Hostel_Blocks -> Wardens for a complaint."""
+    df = run_query(
+        "SELECT (SELECT w.name FROM Wardens w WHERE w.block_id = b.block_id "
+        "        ORDER BY w.warden_id LIMIT 1) AS warden_name, b.block_name "
+        "FROM Students s "
+        "JOIN Rooms r ON r.room_id = s.room_id "
+        "JOIN Hostel_Blocks b ON b.block_id = r.block_id "
+        "WHERE s.usn = ?",
+        (usn,),
+    )
+    if df.empty:
+        return "Unassigned", "Unassigned"
+    return (
+        df.iloc[0]["warden_name"] if pd.notna(df.iloc[0]["warden_name"]) else "Unassigned",
+        df.iloc[0]["block_name"],
+    )
+
+
+def complaints_view_df():
+    """Complaints joined to the warden/block they were routed to."""
+    df = run_query(
+        "SELECT c.complaint_id, c.usn, s.name AS student_name, r.room_no, "
+        "b.block_name, c.category, c.description, c.status, c.warden_remarks, "
+        "(SELECT w.name FROM Wardens w WHERE w.block_id = b.block_id "
+        " ORDER BY w.warden_id LIMIT 1) AS warden_name "
+        "FROM Complaints c "
+        "JOIN Students s ON s.usn = c.usn "
+        "LEFT JOIN Rooms r ON r.room_id = s.room_id "
+        "LEFT JOIN Hostel_Blocks b ON b.block_id = r.block_id "
+        "ORDER BY c.created_at DESC"
+    )
+    if df.empty:
+        return df
+    blocks = df["block_name"].fillna("Unassigned")
+    wardens = df["warden_name"].fillna("Unassigned")
+    return pd.DataFrame({
+        "ID": [int(v) for v in df["complaint_id"]],
+        "USN": df["usn"],
+        "Student": df["student_name"],
+        "Room No": df["room_no"].fillna("—"),
+        "Block": blocks,
+        "Category": df["category"],
+        "Description": df["description"],
+        "Submitted To (Warden & Block)": [
+            f"{w} (Warden – {b})" if w != "Unassigned" else f"Unassigned ({b})"
+            for w, b in zip(wardens, blocks)
+        ],
+        "Status": df["status"].replace({"InProgress": "In Progress"}),
+        "Warden Remarks": df["warden_remarks"].fillna(""),
+    })
+
+
+def render_auth_gate():
+    """Dark-themed login/register screen; stops the script until authenticated."""
+    if st.session_state.get("authenticated"):
+        return
+
+    tabs = st.tabs(["🎓 Student Login / Register", "🛡️ Warden Login / Register"])
+
+    with tabs[0]:
+        mode = st.radio(
+            "Student access", ["Login", "Register"], horizontal=True, key="student_mode"
+        )
+        if mode == "Login":
+            with st.form("student_login"):
+                login_id = st.text_input("USN", placeholder="e.g. 25SUUBECS1282")
+                password = st.text_input("Password", type="password")
+                if st.form_submit_button("Sign in as Student"):
+                    row = run_query(
+                        "SELECT * FROM Users WHERE login_id = ? AND role = 'Student'",
+                        (login_id.strip().upper(),),
+                    )
+                    if row.empty or not verify_password(password, row.iloc[0]["password_hash"]):
+                        st.error("⚠️ Invalid USN or password.")
+                    else:
+                        set_session_user(row.iloc[0])
+                        queue_feedback(f"Welcome back, {row.iloc[0]['full_name']}")
+                        st.rerun()
+        else:
+            with st.form("student_register"):
+                usn = st.text_input("USN", placeholder="e.g. 25SUUBECS1282")
+                full_name = st.text_input("Name")
+                password = st.text_input("Password", type="password")
+                confirm = st.text_input("Confirm Password", type="password")
+                if st.form_submit_button("Create Student Account"):
+                    usn, full_name = usn.strip().upper(), full_name.strip()
+                    existing_user = run_query("SELECT 1 FROM Users WHERE login_id = ?", (usn,))
+                    if not usn or not full_name:
+                        st.error("⚠️ USN and Name are required.")
+                    elif len(password) < 6:
+                        st.error("⚠️ Password must be at least 6 characters.")
+                    elif password != confirm:
+                        st.error("⚠️ Passwords do not match.")
+                    elif not existing_user.empty:
+                        st.error("⚠️ An account with this USN already exists.")
+                    else:
+                        statements = []
+                        if run_query("SELECT 1 FROM Students WHERE usn = ?", (usn,)).empty:
+                            statements.append((
+                                "INSERT INTO Students (usn, name, phone, branch, year, room_id, join_date) "
+                                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                (usn, full_name, "0000000000", "CSE", 1, None,
+                                 date.today().isoformat()),
+                            ))
+                        statements.append((
+                            "INSERT INTO Users (login_id, full_name, password_hash, role, linked_usn, block_id) "
+                            "VALUES (?, ?, ?, 'Student', ?, NULL)",
+                            (usn, full_name, hash_password(password), usn),
+                        ))
+                        if execute_write_many(statements, action="Register Student"):
+                            row = run_query("SELECT * FROM Users WHERE login_id = ?", (usn,))
+                            set_session_user(row.iloc[0])
+                            queue_feedback("Student account created")
+                            st.rerun()
+
+    with tabs[1]:
+        mode = st.radio(
+            "Warden access", ["Login", "Register"], horizontal=True, key="warden_mode"
+        )
+        if mode == "Login":
+            with st.form("warden_login"):
+                login_id = st.text_input("Warden College ID", placeholder="SNPSU@WARDEN01")
+                password = st.text_input("Password", type="password")
+                if st.form_submit_button("Sign in as Warden"):
+                    row = run_query(
+                        "SELECT * FROM Users WHERE login_id = ? AND role = 'Warden'",
+                        (login_id.strip().upper(),),
+                    )
+                    if row.empty or not verify_password(password, row.iloc[0]["password_hash"]):
+                        st.error("⚠️ Invalid Warden ID or password.")
+                    else:
+                        set_session_user(row.iloc[0])
+                        queue_feedback(f"Welcome back, {row.iloc[0]['full_name']}")
+                        st.rerun()
+        else:
+            with st.form("warden_register"):
+                login_id = st.text_input("Warden College ID", placeholder="SNPSU@WARDEN02")
+                full_name = st.text_input("Name")
+                assigned_block = st.selectbox("Assigned Block", BLOCK_NAMES)
+                password = st.text_input("Password", type="password")
+                confirm = st.text_input("Confirm Password", type="password")
+                if st.form_submit_button("Create Warden Account"):
+                    login_id, full_name = login_id.strip().upper(), full_name.strip()
+                    block_id = int(run_query(
+                        "SELECT block_id FROM Hostel_Blocks WHERE block_name = ?",
+                        (assigned_block,),
+                    ).iloc[0, 0])
+                    existing_user = run_query("SELECT 1 FROM Users WHERE login_id = ?", (login_id,))
+                    if not WARDEN_ID_RE.fullmatch(login_id):
+                        st.error("⚠️ Warden ID must look like SNPSU@WARDEN01.")
+                    elif not full_name:
+                        st.error("⚠️ Name is required.")
+                    elif len(password) < 6:
+                        st.error("⚠️ Password must be at least 6 characters.")
+                    elif password != confirm:
+                        st.error("⚠️ Passwords do not match.")
+                    elif not existing_user.empty:
+                        st.error("⚠️ An account with this Warden ID already exists.")
+                    else:
+                        known = run_query(
+                            "SELECT 1 FROM Wardens WHERE name = ? AND block_id = ?",
+                            (full_name, block_id),
+                        )
+                        statements = []
+                        if known.empty:
+                            statements.append((
+                                "INSERT INTO Wardens (name, phone, block_id) VALUES (?, ?, ?)",
+                                (full_name, "0000000000", block_id),
+                            ))
+                        statements.append((
+                            "INSERT INTO Users (login_id, full_name, password_hash, role, linked_usn, block_id) "
+                            "VALUES (?, ?, ?, 'Warden', NULL, ?)",
+                            (login_id, full_name, hash_password(password), block_id),
+                        ))
+                        if execute_write_many(statements, action="Register Warden"):
+                            row = run_query("SELECT * FROM Users WHERE login_id = ?", (login_id,))
+                            set_session_user(row.iloc[0])
+                            queue_feedback("Warden account created")
+                            st.rerun()
+
+    st.stop()
+
+
 # ------------------------------------------------------------------ pages
 
 def page_dashboard():
@@ -741,9 +988,7 @@ def page_dashboard():
     st.dataframe(df, width="stretch")
 
 
-def page_room_allocation():
-    st.title("🛏️ Room Allocation (CRUD)")
-
+def _render_allocation_body():
     st.subheader("Register a new student")
     with st.form("register_student"):
         usn = st.text_input("USN", help="e.g. 22CSE001")
@@ -883,6 +1128,16 @@ def page_room_allocation():
                     st.rerun()
 
 
+def page_room_allocation():
+    st.title("🛏️ Room Allocation (CRUD)")
+    _render_allocation_body()
+
+
+def page_directory():
+    st.title("🧾 Student & Room Directory (CRUD)")
+    _render_allocation_body()
+
+
 def page_fees():
     st.title("💰 Fee Management")
 
@@ -910,6 +1165,59 @@ def page_fees():
                     )
                     if ok:
                         queue_feedback(f"₹{amount:,.2f} payment recorded for {usn}")
+                        st.rerun()
+
+    st.subheader("Pay via UPI QR")
+    with st.container(border=True):
+        qr_usn = st.session_state.get("linked_usn")
+        if not qr_usn:
+            st.info("Log in as a student to generate a payment QR.")
+        else:
+            qr_amount = st.number_input(
+                "Amount (₹)", min_value=1.0, step=100.0, format="%.2f", key="qr_amount"
+            )
+            qr_month = st.text_input(
+                "Month (YYYY-MM)", value=date.today().strftime("%Y-%m"), key="qr_month"
+            )
+            if st.button("Generate Payment QR", key="gen_payment_qr"):
+                if not qr_month or not MONTH_RE.fullmatch(qr_month):
+                    st.error("⚠️ Month must be in YYYY-MM format.")
+                else:
+                    st.session_state["_qr_payload"] = (
+                        f"upi://pay?pa={UPI_PA}&pn={UPI_PN}"
+                        f"&am={qr_amount:.2f}&cu=INR"
+                    )
+                    st.session_state["_qr_amount"] = round(float(qr_amount), 2)
+                    st.session_state["_qr_month"] = qr_month
+            if st.session_state.get("_qr_payload"):
+                qr = qrcode.QRCode(
+                    error_correction=qrcode.constants.ERROR_CORRECT_M,
+                    box_size=8,
+                    border=2,
+                )
+                qr.add_data(st.session_state["_qr_payload"])
+                qr.make(fit=True)
+                qr_img = qr.make_image(fill_color="#070b18", back_color="#ffffff")
+                buf = io.BytesIO()
+                qr_img.save(buf, format="PNG")
+                st.image(
+                    buf.getvalue(), width=260,
+                    caption=f"Pay ₹{st.session_state['_qr_amount']:.2f} "
+                            f"for {st.session_state['_qr_month']}",
+                )
+                st.caption(f"UPI ID: {UPI_PA}")
+                if st.button("Confirm & Mark as Paid", key="confirm_payment_qr"):
+                    ok = execute_write(
+                        "INSERT INTO Fee_Payments (usn, amount, month, status, paid_date) "
+                        "VALUES (?, ?, ?, 'Paid', ?)",
+                        (qr_usn, st.session_state["_qr_amount"],
+                         st.session_state["_qr_month"], date.today().isoformat()),
+                        action="Confirm UPI Payment",
+                    )
+                    if ok:
+                        for key in ("_qr_payload", "_qr_amount", "_qr_month"):
+                            st.session_state.pop(key, None)
+                        queue_feedback("UPI payment confirmed and marked Paid")
                         st.rerun()
 
     st.subheader("Mark Pending payments as Paid")
@@ -959,12 +1267,14 @@ def page_complaints():
     st.title("🛠️ Maintenance Complaints")
 
     st.subheader("Log a new complaint")
-    with st.form("new_complaint"):
-        students = students_df()
-        if students.empty:
-            st.info("No students found.")
-        else:
-            usn = st.selectbox("Student", students["usn"].tolist())
+    students = students_df()
+    if students.empty:
+        st.info("No students found.")
+    else:
+        usn = st.selectbox("Student", students["usn"].tolist())
+        routed_warden, routed_block = routing_for_usn(usn)
+        st.caption(f"Routed to: {routed_warden} (Warden – {routed_block})")
+        with st.form("new_complaint"):
             category = st.selectbox(
                 "Category",
                 ["Maintenance", "Plumbing", "Electrical", "Noise", "Cleanliness", "Water Supply"],
@@ -982,7 +1292,10 @@ def page_complaints():
                         action="Log Complaint",
                     )
                     if ok:
-                        queue_feedback(f"Complaint logged ({status})")
+                        queue_feedback(
+                            f"Complaint logged · Routed to {routed_warden} "
+                            f"(Warden – {routed_block})"
+                        )
                         st.rerun()
 
     st.subheader("Update complaint status")
@@ -1008,109 +1321,233 @@ def page_complaints():
                 queue_feedback(f"Complaint #{cid} → {new_status}")
                 st.rerun()
 
+    st.subheader("My complaints & routing")
+    activity = complaints_view_df()
+    if activity.empty:
+        st.info("No complaints yet.")
+    else:
+        st.dataframe(activity, width="stretch")
 
-def page_reports():
-    st.title("📊 SQL Reports (For Viva)")
 
-    reports = [
-        (
-            "1) Students with INNER JOIN across Students / Rooms / Hostel_Blocks",
-            """
-SELECT s.usn, s.name, s.year, r.room_no, b.block_name, r.monthly_rent
-FROM Students s
-INNER JOIN Rooms r ON r.room_id = s.room_id
-INNER JOIN Hostel_Blocks b ON b.block_id = r.block_id
-ORDER BY b.block_name, r.room_no;
-""",
-        ),
-        (
-            "2) LEFT JOIN: students WITHOUT complaints",
-            """
-SELECT s.usn, s.name, r.room_no
-FROM Students s
-LEFT JOIN Complaints c ON c.usn = s.usn
-LEFT JOIN Rooms r ON r.room_id = s.room_id
-WHERE c.complaint_id IS NULL
-ORDER BY s.usn;
-""",
-        ),
-        (
-            "3) GROUP BY + HAVING: block-wise occupancy and occupied rent revenue",
-            """
-SELECT b.block_name,
-       COUNT(r.room_id) AS room_count,
-       SUM(r.capacity) AS total_capacity,
-       SUM(r.occupied_count) AS occupied_beds,
-       ROUND(SUM(r.monthly_rent * r.occupied_count), 2) AS occupied_rent_revenue
-FROM Hostel_Blocks b
-INNER JOIN Rooms r ON r.block_id = b.block_id
-GROUP BY b.block_name
-HAVING SUM(r.occupied_count) > 0
-ORDER BY b.block_name;
-""",
-        ),
-        (
-            "4) Correlated subquery: students with Pending fees",
-            """
-SELECT s.usn, s.name,
-       (SELECT COUNT(*) FROM Fee_Payments f
-        WHERE f.usn = s.usn AND f.status = 'Pending') AS pending_fees
-FROM Students s
-WHERE (SELECT COUNT(*) FROM Fee_Payments f
-       WHERE f.usn = s.usn AND f.status = 'Pending') > 0
-ORDER BY pending_fees DESC, s.usn;
-""",
-        ),
-        (
-            "5) Multi-table warden summary (Wardens INNER JOIN Blocks, LEFT JOIN Rooms)",
-            """
-SELECT w.warden_id, w.name, b.block_name,
-       COUNT(r.room_id) AS managed_rooms,
-       COALESCE(SUM(r.occupied_count), 0) AS total_occupied_beds
-FROM Wardens w
-INNER JOIN Hostel_Blocks b ON b.block_id = w.block_id
-LEFT JOIN Rooms r ON r.block_id = b.block_id
-GROUP BY w.warden_id, w.name, b.block_name
-ORDER BY w.name;
-""",
-        ),
+def page_warden_dashboard():
+    st.title("📊 Warden Dashboard")
+    block_id = st.session_state.get("block_id")
+    block_name = block_name_for_id(block_id) or "Unassigned"
+    st.caption(f"Assigned block: {block_name}")
+
+    total_students = scalar(
+        "SELECT COUNT(*) FROM Students s JOIN Rooms r ON r.room_id = s.room_id "
+        "WHERE r.block_id = ?", (block_id,)
+    )
+    available_beds = scalar(
+        "SELECT COALESCE(SUM(available_beds), 0) FROM room_vacancy_view WHERE block_name = ?",
+        (block_name,),
+    )
+    pending_fees = scalar(
+        "SELECT COUNT(*) FROM Fee_Payments f "
+        "JOIN Students s ON s.usn = f.usn JOIN Rooms r ON r.room_id = s.room_id "
+        "WHERE f.status = 'Pending' AND r.block_id = ?", (block_id,)
+    )
+    open_complaints = scalar(
+        "SELECT COUNT(*) FROM Complaints c "
+        "JOIN Students s ON s.usn = c.usn JOIN Rooms r ON r.room_id = s.room_id "
+        "WHERE c.status = 'Open' AND r.block_id = ?", (block_id,)
+    )
+
+    kpis = [
+        ("Total Students", total_students, "🎓", "#8b7bff", "rgba(139,123,255,.38)"),
+        ("Available Beds", available_beds, "🛏️", "#34d8ff", "rgba(52,216,255,.36)"),
+        ("Pending Fees", pending_fees, "💰", "#ff8fab", "rgba(255,143,171,.34)"),
+        ("Open Complaints", open_complaints, "🛠️", "#3ddc97", "rgba(61,220,151,.34)"),
     ]
+    cols = st.columns(4)
+    for i, (label, value, icon, accent, glow) in enumerate(kpis):
+        with cols[i]:
+            st.markdown(
+                kpi_card(label, value, icon, accent, glow, delay=0.10 * i),
+                unsafe_allow_html=True,
+            )
 
-    for title, sql in reports:
-        st.subheader(title)
-        st.code(sql, language="sql")
-        df = run_query(sql)
-        if df.empty:
-            st.info("No rows.")
+    st.markdown(
+        '<div class="side-nav-label" style="margin-top:18px">Live insights · interactive charts</div>',
+        unsafe_allow_html=True,
+    )
+    chart_cols = st.columns(2)
+    with chart_cols[0]:
+        st.caption("Block occupancy")
+        with st.container(border=True):
+            render_occupancy_chart(block_name)
+    with chart_cols[1]:
+        st.caption("Fee collection status")
+        with st.container(border=True):
+            render_fee_chart(block_name)
+
+    st.subheader("Room Vacancy (live, from room_vacancy_view)")
+    df = run_query(
+        "SELECT room_no, block_name, capacity, occupied_beds, available_beds "
+        "FROM room_vacancy_view WHERE block_name = ?", (block_name,)
+    )
+    st.dataframe(df, width="stretch")
+
+
+def page_warden_complaints():
+    st.title("🛠️ Received Student Complaints (Action Center)")
+
+    st.subheader("Complaints inbox")
+    all_complaints = complaints_view_df()
+    if all_complaints.empty:
+        st.info("No complaints yet.")
+    else:
+        filters = st.columns(2)
+        block_filter = filters[0].selectbox("Block filter", ["All"] + BLOCK_NAMES)
+        status_filter = filters[1].selectbox(
+            "Status filter", ["All", "Open", "In Progress", "Resolved"]
+        )
+        shown = all_complaints
+        if block_filter != "All":
+            shown = shown[shown["Block"] == block_filter]
+        if status_filter != "All":
+            shown = shown[shown["Status"] == status_filter]
+        if shown.empty:
+            st.info("No complaints match these filters.")
         else:
-            st.dataframe(df, width="stretch")
-        st.divider()
+            st.dataframe(shown, width="stretch")
+
+        st.subheader("Update a complaint")
+        options = [
+            f"{r.ID} — {r.USN} — {r.Category} — {r.Status}"
+            for r in shown.itertuples(index=False)
+        ]
+        sel = st.selectbox("Complaint", options)
+        cid = int(sel.split(" — ")[0])
+        cur = run_query(
+            "SELECT status, warden_remarks FROM Complaints WHERE complaint_id = ?", (cid,)
+        ).iloc[0]
+        labels = ["Open", "In Progress", "Resolved"]
+        to_db = {"Open": "Open", "In Progress": "InProgress", "Resolved": "Resolved"}
+        from_db = {v: k for k, v in to_db.items()}
+        new_label = st.selectbox("New status", labels, index=labels.index(from_db[cur["status"]]))
+        remarks = st.text_area(
+            "Warden remarks / resolution note",
+            value="" if pd.isna(cur["warden_remarks"]) else cur["warden_remarks"],
+        )
+        if st.button("Update Complaint"):
+            ok = execute_write(
+                "UPDATE Complaints SET status = ?, warden_remarks = ? WHERE complaint_id = ?",
+                (to_db[new_label], remarks.strip(), cid),
+                action="Update Complaint",
+            )
+            if ok:
+                queue_feedback(f"Complaint #{cid} updated to {new_label}")
+                st.rerun()
+
+
+def page_warden_fees():
+    st.title("💰 Fee Defaulters & Payment Verification")
+
+    st.subheader("Fee records across blocks")
+    df = run_query(
+        "SELECT f.payment_id, s.usn, s.name AS student_name, r.room_no, b.block_name, "
+        "f.amount, f.month, f.status, f.paid_date "
+        "FROM Fee_Payments f "
+        "JOIN Students s ON s.usn = f.usn "
+        "LEFT JOIN Rooms r ON r.room_id = s.room_id "
+        "LEFT JOIN Hostel_Blocks b ON b.block_id = r.block_id "
+        "ORDER BY f.month DESC, s.usn"
+    )
+    filters = st.columns(2)
+    block_filter = filters[0].selectbox("Block filter", ["All"] + BLOCK_NAMES)
+    status_filter = filters[1].radio("Status filter", ["All", "Paid", "Pending"], horizontal=True)
+    shown = df
+    if block_filter != "All":
+        shown = shown[shown["block_name"] == block_filter]
+    if status_filter != "All":
+        shown = shown[shown["status"] == status_filter]
+    if shown.empty:
+        st.info("No fee records match these filters.")
+    else:
+        st.dataframe(shown, width="stretch")
+
+    st.subheader("Verify pending dues")
+    pending = shown[shown["status"] == "Pending"]
+    if pending.empty:
+        st.info("No pending dues in this view.")
+    else:
+        options = [
+            f"{r.payment_id} — {r.usn} — {r.block_name} — {r.month} — ₹{r.amount:.2f}"
+            for r in pending.itertuples(index=False)
+        ]
+        sel = st.selectbox("Pending due", options)
+        payment_id = int(sel.split(" — ")[0])
+        if st.button("Mark as Paid"):
+            ok = execute_write(
+                "UPDATE Fee_Payments SET status = 'Paid', paid_date = date('now') "
+                "WHERE payment_id = ?",
+                (payment_id,),
+                action="Mark Paid",
+            )
+            if ok:
+                queue_feedback("Pending due verified and marked Paid")
+                st.rerun()
 
 
 # ------------------------------------------------------------------ nav
 
-NAV = [
+STUDENT_NAV = [
     "Dashboard",
     "Room Allocation",
     "Fee Management",
     "Maintenance Complaints",
-    "SQL Reports (For Viva)",
+]
+WARDEN_NAV = [
+    "Warden Dashboard",
+    "Received Student Complaints",
+    "Student & Room Directory",
+    "Fee Defaulters & Payment Verification",
 ]
 
 st.sidebar.markdown(SIDEBAR_BRAND_HTML, unsafe_allow_html=True)
-pg = st.sidebar.radio("Page", NAV, label_visibility="collapsed")
-st.sidebar.markdown(
-    '<div class="side-foot">Hostel Management System · SQLite backed</div>',
-    unsafe_allow_html=True,
+render_auth_gate()
+
+role = st.session_state["role"]
+pg = st.sidebar.radio(
+    "Page",
+    WARDEN_NAV if role == "Warden" else STUDENT_NAV,
+    label_visibility="collapsed",
 )
 
-if pg == "Dashboard":
-    page_dashboard()
-elif pg == "Room Allocation":
-    page_room_allocation()
-elif pg == "Fee Management":
-    page_fees()
-elif pg == "Maintenance Complaints":
-    page_complaints()
-elif pg == "SQL Reports (For Viva)":
-    page_reports()
+identity = html.escape(str(st.session_state["full_name"]))
+login_text = html.escape(str(st.session_state["login_id"]))
+detail = (
+    html.escape(block_name_for_id(st.session_state.get("block_id")))
+    if role == "Warden"
+    else html.escape(str(st.session_state.get("linked_usn") or ""))
+)
+st.sidebar.markdown(
+    f'<div class="side-foot">👤 <b>{identity}</b><br>{role} · {login_text}'
+    + (f'<br>{detail}' if detail else "")
+    + "</div>",
+    unsafe_allow_html=True,
+)
+if st.sidebar.button("Logout", key="logout"):
+    clear_session_user()
+    st.rerun()
+
+if role == "Warden":
+    if pg == "Warden Dashboard":
+        page_warden_dashboard()
+    elif pg == "Received Student Complaints":
+        page_warden_complaints()
+    elif pg == "Student & Room Directory":
+        page_directory()
+    elif pg == "Fee Defaulters & Payment Verification":
+        page_warden_fees()
+else:
+    if pg == "Dashboard":
+        page_dashboard()
+    elif pg == "Room Allocation":
+        page_room_allocation()
+    elif pg == "Fee Management":
+        page_fees()
+    elif pg == "Maintenance Complaints":
+        page_complaints()
